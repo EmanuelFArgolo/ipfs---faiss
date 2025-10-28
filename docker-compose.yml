@@ -1,0 +1,67 @@
+services:
+  ipfs-faiss-indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ipfs-faiss-indexer
+    ports:
+      - "5001:5001"  # IPFS API
+      - "8080:8080"  # IPFS Gateway
+      - "4001:4001"  # IPFS Swarm (TCP)
+      - "4001:4001/udp"  # IPFS Swarm (UDP)
+      - "8000:8000"  # FastAPI application
+    volumes:
+      - ipfs-data:/data/ipfs
+      - faiss-data:/data/faiss
+      - registry-data:/data/registry
+    environment:
+      # IPFS Configuration
+      - IPFS_PATH=/data/ipfs
+      - IPFS_API_URL=http://localhost:5001
+      - IPFS_PUBSUB_TOPIC=local-doc-indexing
+      - IPFS_POLL_INTERVAL=30
+      
+      # FAISS Configuration
+      - FAISS_INDEX_PATH=/data/faiss/index.faiss
+      - VECTORIZER_TYPE=tfidf
+      - VECTORIZER_MAX_FEATURES=5000
+      - VECTORIZER_PATH=/data/faiss/vectorizer.pkl
+      - CHUNK_SIZE=256
+      
+      # Registry Configuration
+      - REGISTRY_DB_PATH=/data/registry/registry.db
+      
+      # API Configuration
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+      - TOP_K_RESULTS=5
+      
+      # Logging
+      - LOG_LEVEL=info
+    
+    restart: unless-stopped
+    
+    networks:
+      - ipfs-network
+    
+    # Resource limits (adjust based on your needs)
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+volumes:
+  ipfs-data:
+    driver: local
+  faiss-data:
+    driver: local
+  registry-data:
+    driver: local
+
+networks:
+  ipfs-network:
+    driver: bridge
