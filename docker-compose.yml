@@ -1,67 +1,68 @@
 services:
-  ipfs-faiss-indexer:
+  # 1. Nó IPFS do Hub
+  ipfs-node:
+    image: ipfs/kubo:latest
+    container_name: hub_ipfs_node
+    ports:
+      - "4001:4001" # Porta P2P
+      - "5001:5001" # API (para o Python)
+      - "8080:8080" # Gateway
+    volumes:
+      - hub_ipfs_data:/data/ipfs
+    networks:
+      - faiss_net
+    command: daemon --migrate=true --enable-pubsub-experiment
+
+  # 2. API FastAPI (seu main.py)
+  faiss-api:
     build:
       context: .
-      dockerfile: Dockerfile
-    container_name: ipfs-faiss-indexer
+      args:
+        REQUIREMENTS_FILE: requirements-vectorizer.txt
+    container_name: hub_faiss_api
     ports:
-      - "5001:5001"  # IPFS API
-      - "8080:8080"  # IPFS Gateway
-      - "4001:4001"  # IPFS Swarm (TCP)
-      - "4001:4001/udp"  # IPFS Swarm (UDP)
-      - "8000:8000"  # FastAPI application
+      - "8000:8000" # Expõe a API
     volumes:
-      - ipfs-data:/data/ipfs
-      - faiss-data:/data/faiss
-      - registry-data:/data/registry
+      # Volumes para persistir os arquivos e índices
+      - hub_faiss_data:/app/data
+      - hub_faiss_indexes:/app/indexes
     environment:
-      # IPFS Configuration
-      - IPFS_PATH=/data/ipfs
-      - IPFS_API_URL=http://localhost:5001
-      - IPFS_PUBSUB_TOPIC=local-doc-indexing
-      - IPFS_POLL_INTERVAL=30
-      
-      # FAISS Configuration
-      - FAISS_INDEX_PATH=/data/faiss/index.faiss
-      - VECTORIZER_TYPE=tfidf
-      - VECTORIZER_MAX_FEATURES=5000
-      - VECTORIZER_PATH=/data/faiss/vectorizer.pkl
-      - CHUNK_SIZE=256
-      
-      # Registry Configuration
-      - REGISTRY_DB_PATH=/data/registry/registry.db
-      
-      # API Configuration
-      - API_HOST=0.0.0.0
-      - API_PORT=8000
-      - TOP_K_RESULTS=5
-      
-      # Logging
-      - LOG_LEVEL=info
-    
-    restart: unless-stopped
-    
+      # Diz à API onde encontrar o IPFS e seus caminhos
+      - IPFS_API_URL=/dns/ipfs-node/tcp/5001
+      - DATA_DIR=/app/data
+      - INDEX_PATH=/app/indexes/faiss.index
+      - META_PATH=/app/indexes/meta.pkl
+      - USE_MINILM=false
+    depends_on:
+      - ipfs-node
     networks:
-      - ipfs-network
-    
-    # Resource limits (adjust based on your needs)
-    deploy:
-      resources:
-        limits:
-          cpus: '2'
-          memory: 4G
-        reservations:
-          cpus: '1'
-          memory: 2G
+      - faiss_net
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  # 3. Worker de Indexação (seu novo index_worker.py)
+  faiss-worker:
+    build:
+      context: .
+      args:
+        REQUIREMENTS_FILE: requirements-vectorizer.txt
+    container_name: hub_faiss_worker
+    command: python -m app.index_worker # Roda o script do worker como módulo
+    depends_on:
+      - faiss-api
+      - ipfs-node
+    environment:
+      # Diz ao worker onde encontrar o IPFS e a API
+      - IPFS_API_URL=/dns/ipfs-node/tcp/5001
+      - API_HOST=http://faiss-api:8000
+      - USE_MINILM=false
+    networks:
+      - faiss_net
+    restart: on-failure
 
 volumes:
-  ipfs-data:
-    driver: local
-  faiss-data:
-    driver: local
-  registry-data:
-    driver: local
+  hub_ipfs_data:
+  hub_faiss_data:
+  hub_faiss_indexes:
 
 networks:
-  ipfs-network:
-    driver: bridge
+  faiss_net:

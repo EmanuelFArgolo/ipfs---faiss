@@ -9,7 +9,20 @@ Uso:
 import argparse
 import sys
 import requests
-from typing import List, Dict
+from typing import Dict
+import logging
+from pathlib import Path
+
+# Setup logging similar to app
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from app.logging_config import setup_logging
+    from app.config import config as app_config
+    setup_logging(level=app_config.log_level)
+except Exception:
+    logging.basicConfig(level=logging.DEBUG)
+
+logger = logging.getLogger(__name__)
 
 
 def search_documents(query: str, api_url: str, top_k: int = 5) -> Dict:
@@ -24,11 +37,13 @@ def search_documents(query: str, api_url: str, top_k: int = 5) -> Dict:
     Returns:
         Resposta da API
     """
+    logger.debug(f"POST {api_url}/search query_len={len(query)} top_k={top_k}")
     response = requests.post(
         f"{api_url}/search",
         json={"query": query, "top_k": top_k},
         timeout=30
     )
+    logger.debug(f"/search status={response.status_code}")
     response.raise_for_status()
     return response.json()
 
@@ -39,48 +54,31 @@ def print_results(data: Dict):
     query = data.get('query', '')
     total = data.get('total_results', 0)
     
-    print(f"\n🔍 Busca: '{query}'")
-    print(f"📊 Total de resultados: {total}")
-    print("=" * 80)
-    
+    logger.info(f"Busca: '{query}' | total={total}")
+
     if not results:
-        print("\n❌ Nenhum resultado encontrado.")
-        print("\n💡 Dicas:")
-        print("   - Verifique se há documentos indexados: curl http://localhost:8000/health")
-        print("   - Adicione documentos usando: python scripts/publish_document.py arquivo.pdf")
+        logger.warning("Nenhum resultado encontrado.")
+        logger.info("Dicas: verifique /health e publique documentos")
         return
     
     for i, result in enumerate(results, 1):
-        print(f"\n📄 Resultado {i}")
-        print(f"   Arquivo: {result['filename']}")
-        print(f"   CID: {result['cid']}")
-        print(f"   Score: {result['score']:.4f}")
-        print(f"   Trecho:")
-        
+        logger.info(
+            f"Resultado {i} arquivo={result['filename']} cid={result['cid']} score={result['score']:.4f}"
+        )
+
         # Formatar excerto
         excerpt = result['excerpt']
         max_length = 200
         if len(excerpt) > max_length:
             excerpt = excerpt[:max_length] + "..."
-        
-        # Quebrar em linhas de 70 caracteres
-        words = excerpt.split()
-        line = "      "
-        for word in words:
-            if len(line) + len(word) + 1 > 76:
-                print(line)
-                line = "      " + word
-            else:
-                line += " " + word if line != "      " else word
-        if line.strip():
-            print(line)
-        
-        print("-" * 80)
+        logger.debug(f"Trecho: {excerpt}")
 
 
 def check_health(api_url: str) -> Dict:
     """Verifica o status da API"""
+    logger.debug(f"GET {api_url}/health")
     response = requests.get(f"{api_url}/health", timeout=5)
+    logger.debug(f"/health status={response.status_code}")
     response.raise_for_status()
     return response.json()
 
@@ -110,38 +108,43 @@ def main():
         action='store_true',
         help="Mostrar status do sistema antes de buscar"
     )
-    
+    parser.add_argument(
+        '--log-level',
+        default=None,
+        help="Nível de log para o script"
+    )
+
     args = parser.parse_args()
-    
+
+    if args.log_level:
+        logging.getLogger().setLevel(args.log_level.upper())
+
     try:
         # Verificar health se solicitado
         if args.show_health:
-            print("🏥 Status do sistema:")
             health = check_health(args.api_url)
-            print(f"   Status: {health['status']}")
-            print(f"   IPFS conectado: {health['ipfs_connected']}")
-            print(f"   Documentos: {health['total_documents']}")
-            print(f"   Embeddings: {health['total_embeddings']}")
-            print(f"   Vetores FAISS: {health['faiss_vectors']}")
-        
+            logger.info(
+                f"Status: {health.get('status')} | IPFS: {health.get('ipfs_connected')} | "
+                f"Docs: {health.get('total_documents')} | Embeddings: {health.get('total_embeddings')} | "
+                f"FAISS: {health.get('faiss_vectors')}"
+            )
+
         # Realizar busca
-        print(f"\n🔎 Buscando por: '{args.query}'...")
+        logger.info(f"Buscando por: '{args.query}'...")
         results = search_documents(args.query, args.api_url, args.top_k)
         
         # Imprimir resultados
         print_results(results)
         
     except requests.exceptions.ConnectionError:
-        print(f"❌ Erro: Não foi possível conectar à API em {args.api_url}")
-        print(f"\n💡 Verifique se o container está rodando:")
-        print(f"   docker-compose ps")
-        print(f"   docker-compose logs -f")
+        logger.error(f"Não foi possível conectar à API em {args.api_url}")
+        logger.info("Verifique se o container está rodando: docker-compose ps; docker-compose logs -f")
         sys.exit(1)
     except requests.exceptions.HTTPError as e:
-        print(f"❌ Erro HTTP: {e}")
+        logger.error(f"Erro HTTP: {e}")
         sys.exit(1)
     except Exception as e:
-        print(f"❌ Erro: {e}")
+        logger.exception(f"Erro: {e}")
         sys.exit(1)
 
 

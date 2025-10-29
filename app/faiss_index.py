@@ -5,6 +5,7 @@ import numpy as np
 import faiss
 from typing import List, Tuple
 from pathlib import Path
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,8 @@ class FAISSIndex:
         self.dimension = dimension
         self.index = None
         self.current_id = 0
-        
+        logger.debug(f"FAISSIndex init path={self.index_path} dim={self.dimension}")
+
         self._load_or_create_index()
     
     def _load_or_create_index(self):
@@ -59,8 +61,11 @@ class FAISSIndex:
             List of assigned IDs
         """
         if embeddings.shape[0] == 0:
+            logger.debug("add_embeddings called with empty array")
             return []
         
+        logger.debug(f"add_embeddings embeddings shape={embeddings.shape}")
+
         # If dimension doesn't match and index is empty, recreate with new dimension
         if embeddings.shape[1] != self.dimension:
             if self.index.ntotal == 0:
@@ -77,8 +82,11 @@ class FAISSIndex:
                 )
         
         # Normalize embeddings for cosine similarity
+        t0 = time.perf_counter()
         faiss.normalize_L2(embeddings)
-        
+        t1 = time.perf_counter()
+        logger.debug(f"Normalization done in {(t1 - t0)*1000:.2f}ms")
+
         # Add to index
         start_id = self.current_id
         self.index.add(embeddings)
@@ -107,6 +115,7 @@ class FAISSIndex:
             logger.warning("Index is empty, no results to return")
             return np.array([]), np.array([])
         
+        logger.debug(f"search k={k} query_shape={query_embedding.shape}")
         # Reshape to (1, dimension) if needed
         if query_embedding.ndim == 1:
             query_embedding = query_embedding.reshape(1, -1)
@@ -118,8 +127,11 @@ class FAISSIndex:
         k = min(k, self.index.ntotal)
         
         # Search
+        t0 = time.perf_counter()
         distances, indices = self.index.search(query_embedding, k)
-        
+        t1 = time.perf_counter()
+        logger.debug(f"FAISS search in {(t1 - t0)*1000:.2f}ms -> {len(indices[0])} hits")
+
         # Convert L2 distances to similarity scores (1 - distance/2)
         # For normalized vectors: cosine_similarity = 1 - L2_distance^2/2
         similarities = 1 - (distances[0] / 2)
@@ -138,4 +150,6 @@ class FAISSIndex:
     
     def get_total_vectors(self) -> int:
         """Get total number of vectors in index"""
-        return self.index.ntotal if self.index else 0
+        total = self.index.ntotal if self.index else 0
+        logger.debug(f"get_total_vectors -> {total}")
+        return total

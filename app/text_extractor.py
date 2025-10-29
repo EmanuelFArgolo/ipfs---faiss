@@ -21,25 +21,30 @@ class TextExtractor:
     def is_supported(cls, filename: str) -> bool:
         """Check if file format is supported"""
         ext = Path(filename).suffix.lower()
-        return ext in cls.SUPPORTED_EXTENSIONS
-    
+        supported = ext in cls.SUPPORTED_EXTENSIONS
+        logger.debug(f"is_supported ext={ext} -> {supported}")
+        return supported
+
     @classmethod
     def extract_text(cls, file_content: bytes, filename: str) -> Optional[str]:
         """Extract text from file content"""
         ext = Path(filename).suffix.lower()
-        
+        logger.debug(f"extract_text filename={filename} ext={ext} bytes={len(file_content)}")
+
         try:
             if ext == ".txt":
-                return cls._extract_txt(file_content)
+                text = cls._extract_txt(file_content)
             elif ext == ".pdf":
-                return cls._extract_pdf(file_content)
+                text = cls._extract_pdf(file_content)
             elif ext == ".md":
-                return cls._extract_markdown(file_content)
+                text = cls._extract_markdown(file_content)
             elif ext == ".docx":
-                return cls._extract_docx(file_content)
+                text = cls._extract_docx(file_content)
             else:
                 logger.warning(f"Unsupported file format: {ext}")
                 return None
+            logger.debug(f"extract_text -> {len(text) if text else 0} chars")
+            return text
         except Exception as e:
             logger.error(f"Error extracting text from {filename}: {e}")
             return None
@@ -50,7 +55,8 @@ class TextExtractor:
         # Try multiple encodings
         for encoding in ["utf-8", "latin-1", "cp1252"]:
             try:
-                return content.decode(encoding)
+                text = content.decode(encoding)
+                return text
             except UnicodeDecodeError:
                 continue
         # Fallback with error handling
@@ -62,7 +68,8 @@ class TextExtractor:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(content)
             tmp_path = tmp.name
-        
+        logger.debug(f"PDF temp file created at {tmp_path}")
+
         try:
             text = []
             with open(tmp_path, "rb") as f:
@@ -71,10 +78,13 @@ class TextExtractor:
                     page_text = page.extract_text()
                     if page_text:
                         text.append(page_text)
-            return "\n".join(text)
+            joined = "\n".join(text)
+            logger.debug(f"PDF extracted chars={len(joined)} pages={len(getattr(reader, 'pages', []))}")
+            return joined
         finally:
             os.unlink(tmp_path)
-    
+            logger.debug(f"PDF temp file removed {tmp_path}")
+
     @staticmethod
     def _extract_markdown(content: bytes) -> str:
         """Extract text from .md files"""
@@ -92,16 +102,20 @@ class TextExtractor:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
             tmp.write(content)
             tmp_path = tmp.name
-        
+        logger.debug(f"DOCX temp file created at {tmp_path}")
+
         try:
             doc = docx.Document(tmp_path)
             text = []
             for paragraph in doc.paragraphs:
                 if paragraph.text.strip():
                     text.append(paragraph.text)
-            return "\n".join(text)
+            joined = "\n".join(text)
+            logger.debug(f"DOCX extracted chars={len(joined)} paragraphs={len(doc.paragraphs)}")
+            return joined
         finally:
             os.unlink(tmp_path)
+            logger.debug(f"DOCX temp file removed {tmp_path}")
 
 
 def chunk_text(text: str, chunk_size: int = 256, overlap: int = 50) -> list[str]:
@@ -129,5 +143,6 @@ def chunk_text(text: str, chunk_size: int = 256, overlap: int = 50) -> list[str]
         if chunk.strip():
             chunks.append(chunk)
         i += chunk_size - overlap
-    
+    logger.debug(f"chunk_text produced {len(chunks)} chunks from {len(words)} words")
+
     return chunks if chunks else [text]

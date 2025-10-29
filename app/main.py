@@ -1,382 +1,227 @@
-"""Main FastAPI application"""
-import logging
-import asyncio
-import threading
-from contextlib import asynccontextmanager
-from typing import List, Dict, Optional
-
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+import os
+import json
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from pydantic import BaseModel
+from app.core import FAISSIndexer, FAISSSearcher
+from typing import List
+from app.ipfs_client import IPFSClient
 
-from .config import config
-from .registry import Registry
-from .text_extractor import TextExtractor, chunk_text
-from .embeddings import EmbeddingGenerator
-from .faiss_index import FAISSIndex
-from .ipfs_monitor import IPFSMonitor
+# --- Configuração IPFS ---
+IPFS_API_URL = os.getenv("IPFS_API_URL", "/ip4/127.0.0.1/tcp/5001")
+try:
+    ipfs = IPFSClient(IPFS_API_URL)
+    if ipfs.check_connection():
+        print(f"✅ (API) Conectado ao nó IPFS em {ipfs.base_url}")
+    else:
+        print(f"⚠️ (API) Falha ao verificar conexão IPFS em {ipfs.base_url}")
+        ipfs = None
+except Exception as e:
+    print(f"⚠️ (API) Falha ao inicializar cliente IPFS: {e}")
+    ipfs = None
 
-# Configure logging
-logging.basicConfig(
-    level=config.log_level.upper(),
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
-logger = logging.getLogger(__name__)
+# --- Configuração FAISS (do seu código) ---
+DATA_DIR = os.getenv("DATA_DIR", "data")
+INDEX_PATH = os.getenv("INDEX_PATH", "faiss.index")
+META_PATH = os.getenv("META_PATH", "meta.pkl")
 
-# Global instances
-registry: Optional[Registry] = None
-embedding_generator: Optional[EmbeddingGenerator] = None
-faiss_index: Optional[FAISSIndex] = None
-ipfs_monitor: Optional[IPFSMonitor] = None
-monitor_task: Optional[asyncio.Task] = None
+# Garante que os diretórios existam
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(INDEX_PATH), exist_ok=True)
 
+# Caminho para o nosso novo mapa de CIDs
+CID_MAP_PATH = os.path.join(os.path.dirname(INDEX_PATH), "cid_map.json")
+
+app = FastAPI(title="Serviço Hub FAISS + IPFS")
+
+searcher = None
+if os.path.exists(INDEX_PATH) and os.path.exists(META_PATH):
+    try:
+        searcher = FAISSSearcher(INDEX_PATH, META_PATH)
+        print("✅ (API) Pesquisador FAISS carregado.")
+    except Exception as e:
+        print(f"⚠️ (API) Índice corrompido: {e}")
 
 class SearchRequest(BaseModel):
-    """Search request model"""
     query: str
-    top_k: Optional[int] = None
-
-
-class SearchResult(BaseModel):
-    """Search result model"""
-    cid: str
-    filename: str
-    score: float
-    excerpt: str
-
-
-class SearchResponse(BaseModel):
-    """Search response model"""
-    results: List[SearchResult]
-    query: str
-    total_results: int
-
-
-class HealthResponse(BaseModel):
-    """Health check response model"""
-    status: str
-    ipfs_connected: bool
-    total_documents: int
-    total_embeddings: int
-    faiss_vectors: int
-
+    top_k: int = 3
 
 class IndexRequest(BaseModel):
-    """Request to index a document"""
     cid: str
     filename: str
 
-
-class IndexResponse(BaseModel):
-    """Response after indexing a document"""
-    success: bool
-    message: str
-    cid: str
-    chunks_indexed: int
-
-
-async def process_document(cid: str, filename: str):
-    """
-    Process a document: extract text, generate embeddings, index
-    
-    Args:
-        cid: IPFS content identifier
-        filename: Document filename
-    
-    Returns:
-        dict: Processing result with chunks count
-    """
-    global registry, embedding_generator, faiss_index, ipfs_monitor
-    
+def get_cid_map():
+    """Carrega o mapa de CIDs do disco."""
+    if not os.path.exists(CID_MAP_PATH):
+        return {}
     try:
-        logger.info(f"Processing document: {cid} ({filename})")
-        
-        # Check if already processed
-        if registry.is_cid_processed(cid):
-            logger.info(f"CID {cid} already processed, skipping")
-            return {"chunks": 0, "already_processed": True}
-        
-        # Check if file type is supported
-        if not TextExtractor.is_supported(filename):
-            logger.warning(f"Unsupported file type: {filename}")
-            return {"chunks": 0, "error": "Unsupported file type"}
-        
-        # Retrieve content from IPFS
-        content = ipfs_monitor.get_content(cid)
-        if not content:
-            logger.error(f"Failed to retrieve content for {cid}")
-            return {"chunks": 0, "error": "Failed to retrieve content"}
-        
-        # Extract text
-        text = TextExtractor.extract_text(content, filename)
-        if not text or not text.strip():
-            logger.warning(f"No text extracted from {cid}")
-            return {"chunks": 0, "error": "No text extracted"}
-        
-        logger.info(f"Extracted {len(text)} characters from {filename}")
-        
-        # Chunk text
-        chunks = chunk_text(text, chunk_size=config.chunk_size)
-        if not chunks:
-            logger.warning(f"No chunks generated from {cid}")
-            return {"chunks": 0, "error": "No chunks generated"}
-        
-        logger.info(f"Generated {len(chunks)} chunks from {filename}")
-        
-        # Generate embeddings
-        embeddings = embedding_generator.generate_embeddings(chunks)
-        
-        # Add to FAISS index
-        faiss_ids = faiss_index.add_embeddings(embeddings)
-        
-        # Update registry
-        for i, (chunk, faiss_id) in enumerate(zip(chunks, faiss_ids)):
-            registry.add_embedding(
-                cid=cid,
-                filename=filename,
-                excerpt=chunk[:500],  # Store first 500 chars
-                chunk_index=i,
-                faiss_id=faiss_id
-            )
-        
-        # Mark CID as processed
-        registry.mark_cid_processed(cid, filename, len(content))
-        
-        # Save FAISS index
-        faiss_index.save()
-        
-        logger.info(f"Successfully processed {cid}: {len(chunks)} chunks indexed")
-        
-        return {"chunks": len(chunks), "success": True}
-        
-    except Exception as e:
-        logger.error(f"Error processing document {cid}: {e}", exc_info=True)
-        return {"chunks": 0, "error": str(e)}
+        with open(CID_MAP_PATH, "r") as f:
+            return json.load(f)
+    except json.JSONDecodeError:
+        return {}
 
+def save_cid_map(cid_map):
+    """Salva o mapa de CIDs no disco."""
+    with open(CID_MAP_PATH, "w") as f:
+        json.dump(cid_map, f, indent=2)
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application lifespan manager"""
-    global registry, embedding_generator, faiss_index, ipfs_monitor, monitor_task
-    
-    logger.info("Starting application...")
-    
-    # Initialize components
+@app.post("/index")
+def index_documents():
+    """(Re)indexa manualmente TUDO o que está na pasta DATA_DIR."""
+    global searcher
     try:
-        # Registry
-        registry = Registry(config.registry_db_path)
-        logger.info("Registry initialized")
-        
-        # Embedding generator (TF-IDF)
-        embedding_generator = EmbeddingGenerator(
-            max_features=config.vectorizer_max_features,
-            vectorizer_path=config.vectorizer_path
-        )
-        logger.info("TF-IDF vectorizer initialized")
-        
-        # FAISS index
-        faiss_index = FAISSIndex(
-            config.faiss_index_path,
-            embedding_generator.get_dimension()
-        )
-        logger.info("FAISS index initialized")
-        
-        # IPFS monitor
-        ipfs_monitor = IPFSMonitor(
-            config.ipfs_api_url,
-            config.ipfs_pubsub_topic,
-            config.ipfs_poll_interval
-        )
-        
-        # Wait for IPFS to be ready
-        logger.info("Waiting for IPFS connection...")
-        max_retries = 30
-        for i in range(max_retries):
-            if ipfs_monitor.check_connection():
-                break
-            if i < max_retries - 1:
-                logger.info(f"IPFS not ready, retrying in 2 seconds... ({i+1}/{max_retries})")
-                await asyncio.sleep(2)
-        else:
-            logger.warning("IPFS connection timeout, continuing anyway...")
-        
-        logger.info("Application components initialized successfully")
-        
-        # TODO: PubSub temporarily disabled to prevent blocking
-        # Will be re-enabled with proper async handling
-        logger.warning("IPFS PubSub monitoring is currently disabled")
-        logger.info("You can manually publish documents using the API or scripts")
-        
+        print("(API) Reindexação manual iniciada...")
+        indexer = FAISSIndexer(DATA_DIR, INDEX_PATH, META_PATH)
+        indexer.index()
+        searcher = FAISSSearcher(INDEX_PATH, META_PATH)
+        print("✅ (API) Reindexação manual concluída.")
+        return {"status": "success", "message": "Documentos indexados."}
     except Exception as e:
-        logger.error(f"Failed to start application: {e}", exc_info=True)
-        raise
-    
-    yield
-    
-    # Cleanup
-    logger.info("Shutting down application...")
-    if ipfs_monitor:
-        ipfs_monitor.stop()
-    if monitor_task:
-        monitor_task.cancel()
-        try:
-            await monitor_task
-        except asyncio.CancelledError:
-            pass
-    if faiss_index:
-        faiss_index.save()
-    logger.info("Application shutdown complete")
+        import traceback
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
-
-# Create FastAPI app
-app = FastAPI(
-    title="IPFS + FAISS Document Indexer",
-    description="Local document indexing and semantic search using IPFS and FAISS",
-    version="1.0.0",
-    lifespan=lifespan
-)
-
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """Health check endpoint"""
-    ipfs_connected = ipfs_monitor.check_connection() if ipfs_monitor else False
-    stats = registry.get_stats() if registry else {"processed_cids": 0, "total_embeddings": 0}
-    faiss_vectors = faiss_index.get_total_vectors() if faiss_index else 0
-    
-    return HealthResponse(
-        status="healthy" if ipfs_connected else "degraded",
-        ipfs_connected=ipfs_connected,
-        total_documents=stats["processed_cids"],
-        total_embeddings=stats["total_embeddings"],
-        faiss_vectors=faiss_vectors
-    )
-
-
-@app.post("/index", response_model=IndexResponse)
-async def index_document(request: IndexRequest):
+@app.post("/index-cid")
+def index_cid(request: IndexRequest):
     """
-    Manually index a document from IPFS
-    
-    Args:
-        request: CID and filename of the document to index
-    
-    Returns:
-        Indexing result
+    [NOVA ROTA] Baixa um arquivo via CID e o indexa.
+    Esta rota é chamada pelo 'index_worker.py'.
     """
+    global searcher
+    if ipfs is None:
+        raise HTTPException(503, "Serviço IPFS não conectado")
+
+    print(f"(API) Indexando por CID: {request.filename} ({request.cid})")
+    target_path = os.path.join(DATA_DIR, request.filename)
+
+    if os.path.exists(target_path):
+        print(f"(API) Arquivo {request.filename} já existe. Reindexando...")
+        # (Opcional: verificar hash se quiser ter certeza que é o mesmo)
+
     try:
-        # Check if already processed
-        if registry.is_cid_processed(request.cid):
-            return IndexResponse(
-                success=False,
-                message="Document already indexed",
-                cid=request.cid,
-                chunks_indexed=0
-            )
-        
-        # Process the document
-        result = await process_document(request.cid, request.filename)
-        
-        return IndexResponse(
-            success=True,
-            message="Document indexed successfully",
-            cid=request.cid,
-            chunks_indexed=result.get('chunks', 0)
-        )
-    
+        # 1. Baixar o conteúdo do IPFS
+        print(f"(API) Baixando {request.filename} do IPFS...")
+        content_bytes = ipfs.cat(request.cid)
+        with open(target_path, "wb") as f:
+            f.write(content_bytes)
+
+        # 2. Atualizar o mapa de CIDs
+        cid_map = get_cid_map()
+        cid_map[request.filename] = request.cid
+        save_cid_map(cid_map)
+
+        # 3. Chamar o FAISSIndexer (reindexa tudo)
+        # (Uma otimização futura seria adicionar ao índice sem refazer tudo)
+        indexer = FAISSIndexer(DATA_DIR, INDEX_PATH, META_PATH)
+        indexer.index()
+        searcher = FAISSSearcher(INDEX_PATH, META_PATH)
+
+        return {"status": "success", "message": f"{request.filename} baixado e indexado."}
+
     except Exception as e:
-        logger.error(f"Error indexing document: {e}", exc_info=True)
-        return IndexResponse(
-            success=False,
-            message=f"Error: {str(e)}",
-            cid=request.cid,
-            chunks_indexed=0
-        )
+        import traceback
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/search")
+def search(request: SearchRequest):
+    """
+    [MODIFICADO] Busca no FAISS e retorna os resultados com o CID.
+    """
+    if searcher is None:
+        raise HTTPException(status_code=400, detail="Índice não criado. POST /index primeiro.")
 
-@app.post("/search", response_model=SearchResponse)
-async def search_documents(request: SearchRequest):
+    results = searcher.search(request.query, request.top_k)
+
+    # Carrega o mapa de CIDs para enriquecer os resultados
+    cid_map = get_cid_map()
+
+    final_results = []
+    for res in results:
+        filename = res.get("source") # "source" é o filename
+        cid = cid_map.get(filename)  # Pega o CID do nosso mapa
+        res["cid"] = cid             # Adiciona o CID no JSON de resposta
+        final_results.append(res)
+
+    return {"results": final_results}
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "indexed": searcher is not None}
+
+@app.post("/upload")
+async def upload_files(files: List[UploadFile] = File(...)):
     """
-    Search for documents similar to the query
-    
-    Args:
-        request: Search request with query and optional top_k
-    
-    Returns:
-        Search results with similar document excerpts
+    [MODIFICADO] Rota de upload manual do Admin (no Hub).
+    Agora também adiciona ao IPFS e atualiza o mapa de CIDs.
     """
-    if not request.query or not request.query.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty")
-    
-    if not embedding_generator or not faiss_index or not registry:
-        raise HTTPException(status_code=503, detail="Service not fully initialized")
-    
-    if faiss_index.get_total_vectors() == 0:
-        return SearchResponse(
-            results=[],
-            query=request.query,
-            total_results=0
-        )
-    
+    global searcher
+    if ipfs is None:
+        raise HTTPException(503, "Serviço IPFS não conectado")
+
+    supported_extensions = {".txt", ".md", ".pdf", ".docx"}
+    uploaded_files = []
+    rejected_files = []
+    cid_map = get_cid_map()
+
     try:
-        # Generate query embedding
-        query_embedding = embedding_generator.generate_embedding(request.query)
-        
-        # Search FAISS index
-        k = request.top_k or config.top_k_results
-        similarities, indices = faiss_index.search(query_embedding, k=k)
-        
-        # Retrieve metadata from registry
-        results = []
-        for score, idx in zip(similarities, indices):
-            metadata = registry.get_embedding_by_faiss_id(int(idx))
-            if metadata:
-                results.append(SearchResult(
-                    cid=metadata["cid"],
-                    filename=metadata["filename"],
-                    score=float(score),
-                    excerpt=metadata["excerpt"]
-                ))
-        
-        return SearchResponse(
-            results=results,
-            query=request.query,
-            total_results=len(results)
-        )
-        
-    except Exception as e:
-        logger.error(f"Search error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+        for file in files:
+            file_ext = os.path.splitext(file.filename)[1].lower()
+            if file_ext not in supported_extensions:
+                rejected_files.append({"filename": file.filename, "reason": "Extensão não suportada"})
+                continue
 
+            # 1. Salvar ficheiro no DATA_DIR
+            file_path = os.path.join(DATA_DIR, file.filename)
+            content = await file.read()
+            with open(file_path, "wb") as f:
+                f.write(content)
 
-@app.get("/")
-async def root():
-    """Root endpoint"""
-    return {
-        "name": "IPFS + FAISS Document Indexer",
-        "version": "1.0.0",
-        "endpoints": {
-            "health": "/health",
-            "search": "/search (POST)",
-            "docs": "/docs"
+            # 2. Adicionar ao IPFS local
+            res = ipfs.add(file_path)
+            cid = res['Hash']
+
+            # 3. Atualizar mapa de CIDs
+            cid_map[file.filename] = cid
+            uploaded_files.append({"filename": file.filename, "cid": cid})
+
+        save_cid_map(cid_map)
+
+        if not uploaded_files:
+            raise HTTPException(status_code=400, detail="Nenhum ficheiro válido.")
+
+        # 4. Reindexar (FAISS)
+        print(f"🔄 Reindexando após upload manual...")
+        indexer = FAISSIndexer(DATA_DIR, INDEX_PATH, META_PATH)
+        indexer.index()
+        searcher = FAISSSearcher(INDEX_PATH, META_PATH)
+
+        return {
+            "status": "success",
+            "message": "Ficheiro(s) carregado(s), adicionado(s) ao IPFS e indexado(s).",
+            "uploaded": uploaded_files,
+            "rejected": rejected_files if rejected_files else None
         }
-    }
 
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(
-        "app.main:app",
-        host=config.api_host,
-        port=config.api_port,
-        log_level=config.log_level.lower()
-    )
+@app.get("/files")
+def list_files():
+    """Lista os ficheiros na pasta data/ (seu código original)."""
+    if not os.path.exists(DATA_DIR):
+        return {"files": [], "count": 0}
+
+    files = []
+    for file_path in os.listdir(DATA_DIR):
+        full_path = os.path.join(DATA_DIR, file_path)
+        if os.path.isfile(full_path):
+            file_size = os.path.getsize(full_path)
+            files.append({
+                "filename": file_path,
+                "size_bytes": file_size,
+                "size_kb": round(file_size / 1024, 2)
+            })
+
+    return {"files": files, "count": len(files)}

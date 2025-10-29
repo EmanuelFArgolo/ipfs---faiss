@@ -10,6 +10,18 @@ import json
 import sys
 from pathlib import Path
 import requests
+import logging
+
+# Setup logging
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from app.logging_config import setup_logging
+    from app.config import config as app_config
+    setup_logging(level=app_config.log_level)
+except Exception:
+    logging.basicConfig(level=logging.DEBUG)
+
+logger = logging.getLogger(__name__)
 
 
 def upload_document(file_path: Path, api_url: str = "http://localhost:8000"):
@@ -23,20 +35,18 @@ def upload_document(file_path: Path, api_url: str = "http://localhost:8000"):
     
     # Verificar se arquivo existe
     if not file_path.exists():
-        print(f"ERRO: Arquivo nao encontrado: {file_path}")
+        logger.error(f"Arquivo nao encontrado: {file_path}")
         sys.exit(1)
     
     # Extensoes suportadas
     supported = {'.txt', '.pdf', '.md', '.docx'}
     if file_path.suffix.lower() not in supported:
-        print(f"AVISO: Extensao {file_path.suffix} pode nao ser suportada")
-        print(f"   Suportadas: {', '.join(supported)}")
-    
-    print(f"\n>> Fazendo upload de: {file_path.name}")
-    print(f"   Tamanho: {file_path.stat().st_size:,} bytes")
-    
+        logger.warning(f"Extensao {file_path.suffix} pode nao ser suportada | suportadas={supported}")
+
+    logger.info(f"Fazendo upload de: {file_path.name} ({file_path.stat().st_size:,} bytes)")
+
     # Passo 1: Adicionar ao IPFS
-    print(f"\n[1] Adicionando ao IPFS...")
+    logger.info("[1] Adicionando ao IPFS...")
     try:
         with open(file_path, 'rb') as f:
             files = {'file': f}
@@ -45,11 +55,12 @@ def upload_document(file_path: Path, api_url: str = "http://localhost:8000"):
                 files=files,
                 timeout=60
             )
+            logger.debug(f"/add status={response.status_code}")
             response.raise_for_status()
         
         cid = response.json()['Hash']
-        print(f"   OK - CID: {cid}")
-        
+        logger.info(f"CID: {cid}")
+
         # Verificar se esta pinned (por padrao, 'ipfs add' ja faz pin)
         try:
             pin_check = requests.post(
@@ -58,22 +69,20 @@ def upload_document(file_path: Path, api_url: str = "http://localhost:8000"):
                 timeout=5
             )
             if pin_check.status_code == 200:
-                print(f"   OK - Arquivo PINNED (disponivel na rede)")
+                logger.info("Arquivo PINNED (disponivel na rede)")
             else:
-                print(f"   AVISO - Arquivo pode nao estar pinned")
-        except:
-            pass  # Nao e critico
-    
+                logger.warning("Arquivo pode nao estar pinned")
+        except Exception:
+            logger.debug("Falha ao verificar pin; ignorando")
+
     except requests.exceptions.RequestException as e:
-        print(f"   ERRO IPFS: {e}")
-        print(f"\nDica: Verifique se o container esta rodando:")
-        print(f"   docker-compose ps")
+        logger.error(f"IPFS erro: {e}")
+        logger.info("Verifique se o container esta rodando: docker-compose ps")
         sys.exit(1)
     
     # Passo 2: Processar documento (extrair texto)
-    print(f"\n[2] Processando documento...")
-    print(f"   Extraindo texto do IPFS...")
-    
+    logger.info("[2] Processando documento... Extraindo texto do IPFS...")
+
     try:
         # Recuperar conteúdo do IPFS
         response = requests.post(
@@ -83,51 +92,37 @@ def upload_document(file_path: Path, api_url: str = "http://localhost:8000"):
         )
         response.raise_for_status()
         content = response.content
-        
+        logger.debug(f"Conteudo recuperado bytes={len(content)}")
+
         # Para .txt, decodificar diretamente
         if file_path.suffix.lower() == '.txt':
             text = content.decode('utf-8', errors='ignore')
-            print(f"   OK - Texto extraido: {len(text)} caracteres")
-            print(f"\n   Previa:")
-            print(f"   {text[:200]}{'...' if len(text) > 200 else ''}")
+            logger.info(f"Texto extraido: {len(text)} caracteres")
+            logger.debug(f"Previa: {text[:200]}{'...' if len(text) > 200 else ''}")
         else:
             # Para outros formatos, seria necessario processar
-            print(f"   AVISO: Formato {file_path.suffix} requer processamento especial")
+            logger.warning(f"Formato {file_path.suffix} requer processamento especial")
             text = content.decode('utf-8', errors='ignore')
     
     except Exception as e:
-        print(f"   ERRO ao extrair texto: {e}")
+        logger.exception(f"Erro ao extrair texto: {e}")
         sys.exit(1)
     
     # Passo 3: Buscar para verificar
-    print(f"\n[3] Verificando sistema...")
+    logger.info("[3] Verificando sistema...")
     try:
         response = requests.get(f"{api_url}/health", timeout=5)
         if response.status_code == 200:
             data = response.json()
-            print(f"   OK - API respondendo")
-            print(f"   Documentos indexados: {data['total_documents']}")
-            print(f"   Vetores FAISS: {data['faiss_vectors']}")
+            logger.info(
+                f"API OK | documentos={data['total_documents']} | faiss={data['faiss_vectors']}"
+            )
     except Exception as e:
-        print(f"   AVISO: Nao foi possivel verificar: {e}")
-    
-    print(f"\n>> Upload concluido!")
-    print(f"\nInformacoes:")
-    print(f"   CID: {cid}")
-    print(f"   Arquivo: {file_path.name}")
-    print(f"   Localizacao IPFS: http://localhost:8080/ipfs/{cid}")
-    
-    print(f"\nProximos passos:")
-    print(f"   Como o PubSub esta desabilitado, voce precisa:")
-    print(f"   1. Processar o documento manualmente via API, OU")
-    print(f"   2. Habilitar PubSub no codigo (app/main.py)")
-    
-    print(f"\nPara buscar (quando indexado):")
+        logger.warning(f"Nao foi possivel verificar: {e}")
 
-    print(f"   Invoke-RestMethod -Uri {api_url}/search -Method POST `")
-    print(f"     -Body (@{{query='palavra-chave'}} | ConvertTo-Json) `")
-    print(f"     -ContentType 'application/json'")
-    
+    logger.info("Upload concluido!")
+    logger.info(f"CID: {cid} | Arquivo: {file_path.name} | URL: http://localhost:8080/ipfs/{cid}")
+
     return cid
 
 
@@ -135,8 +130,12 @@ def main():
     parser = argparse.ArgumentParser(description="Upload direto de documento")
     parser.add_argument('file', type=Path, help="Arquivo para upload")
     parser.add_argument('--api-url', default='http://localhost:8000', help="URL da API")
-    
+    parser.add_argument('--log-level', default=None, help="Nivel de log")
+
     args = parser.parse_args()
+
+    if args.log_level:
+        logging.getLogger().setLevel(args.log_level.upper())
     upload_document(args.file, args.api_url)
 
 
